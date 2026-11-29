@@ -69,6 +69,7 @@ struct fsg_lun_opts {
 
 struct fsg_opts {
 	struct fsg_common *common;
+	struct device *android_dev;
 	struct usb_function_instance func_inst;
 	struct fsg_lun_opts lun0;
 	struct config_group *default_groups[2];

@@ -209,6 +209,7 @@ static const char fsg_string_interface[] = "Mass Storage";
 
 #include "storage_common.h"
 #include "f_mass_storage.h"
+#include <linux/usb/android_configfs_uevent.h>
 
 /* Static strings, in UTF-8 (for simplicity we use only ASCII characters) */
 static struct usb_string		fsg_strings[] = {
@@ -288,6 +289,14 @@ struct fsg_common {
 	void			*private_data;
 
 	char inquiry_string[INQUIRY_STRING_LEN];
+
+	/* Samsung OEM inquiry and version information */
+	struct mutex oem_string_lock;
+	bool oem_inquiry;
+	bool inquiry_override;
+	char vendor_string[8 + 1];
+	char product_string[16 + 1];
+	char version_string[100 + 1];
 };
 
 struct fsg_dev {
@@ -1072,12 +1081,34 @@ static int do_inquiry(struct fsg_common *common, struct fsg_buffhd *bh)
 	buf[5] = 0;		/* No special options */
 	buf[6] = 0;
 	buf[7] = 0;
-	if (curlun->inquiry_string[0])
+	if (curlun->inquiry_string[0]) {
 		memcpy(buf + 8, curlun->inquiry_string,
-		       sizeof(curlun->inquiry_string));
-	else
-		memcpy(buf + 8, common->inquiry_string,
-		       sizeof(common->inquiry_string));
+		       INQUIRY_STRING_LEN - 1);
+	} else {
+		char product[17];
+		char inquiry[INQUIRY_STRING_LEN];
+
+		mutex_lock(&common->oem_string_lock);
+
+		if (!common->oem_inquiry) {
+			memcpy(buf + 8, common->inquiry_string,
+			       INQUIRY_STRING_LEN - 1);
+			mutex_unlock(&common->oem_string_lock);
+			return 36;
+		}
+
+		strscpy(product, common->product_string, sizeof(product));
+
+		if (common->lun > 0 && strlen(product) <= 11)
+			strlcat(product, " Card", sizeof(product));
+
+		snprintf(inquiry, sizeof(inquiry), "%-8.8s%-16.16s%04x",
+			 common->vendor_string, product, 1);
+
+		mutex_unlock(&common->oem_string_lock);
+
+		memcpy(buf + 8, inquiry, sizeof(inquiry) - 1);
+	}
 	return 36;
 }
 
@@ -2714,6 +2745,16 @@ static struct fsg_common *fsg_common_setup(struct fsg_common *common)
 	} else {
 		common->free_storage_on_release = 0;
 	}
+	mutex_init(&common->oem_string_lock);
+	common->oem_inquiry = false;
+	common->inquiry_override = false;
+	strscpy(common->vendor_string, "SAMSUNG",
+		sizeof(common->vendor_string));
+	strscpy(common->product_string, "File-Stor Gadget",
+		sizeof(common->product_string));
+	memset(common->version_string, 0,
+	       sizeof(common->version_string));
+
 	init_rwsem(&common->filesem);
 	spin_lock_init(&common->lock);
 	init_completion(&common->thread_notifier);
@@ -2990,13 +3031,21 @@ void fsg_common_set_inquiry_string(struct fsg_common *common, const char *vn,
 
 	/* Prepare inquiryString */
 	i = get_default_bcdDevice();
+
+	mutex_lock(&common->oem_string_lock);
+	if (!vn && !pn && common->inquiry_override) {
+		mutex_unlock(&common->oem_string_lock);
+		return;
+	}
+
 	snprintf(common->inquiry_string, sizeof(common->inquiry_string),
-		 "%-8s%-16s%04x", vn ?: "Linux",
+		 "%-8.8s%-16.16s%04x", vn ?: "Linux",
 		 /* Assume product name dependent on the first LUN */
 		 pn ?: ((*common->luns)->cdrom
 		     ? "File-CD Gadget"
 		     : "File-Stor Gadget"),
 		 i);
+	mutex_unlock(&common->oem_string_lock);
 }
 EXPORT_SYMBOL_GPL(fsg_common_set_inquiry_string);
 
@@ -3482,11 +3531,184 @@ static const struct config_item_type fsg_func_type = {
 	.ct_owner	= THIS_MODULE,
 };
 
+#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
+static ssize_t fsg_oem_store_string(char *dst, size_t capacity,
+				  const char *buf, size_t count)
+{
+	size_t len = count;
+
+	if (len && buf[len - 1] == '\n')
+		len--;
+	if (len && buf[len - 1] == '\r')
+		len--;
+
+	if (len >= capacity || memchr(buf, '\0', len))
+		return -EINVAL;
+
+	memset(dst, 0, capacity);
+	memcpy(dst, buf, len);
+
+	return count;
+}
+
+static ssize_t inquiry_string_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = sysfs_emit(buf, "%s\n", common->inquiry_string);
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static ssize_t inquiry_string_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = fsg_oem_store_string(common->inquiry_string,
+			sizeof(common->inquiry_string), buf, count);
+	if (ret >= 0) {
+		common->oem_inquiry = false;
+		common->inquiry_override = true;
+	}
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static DEVICE_ATTR_RW(inquiry_string);
+
+static ssize_t vendor_string_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = sysfs_emit(buf, "%s\n", common->vendor_string);
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static ssize_t vendor_string_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = fsg_oem_store_string(common->vendor_string,
+			sizeof(common->vendor_string), buf, count);
+	if (ret >= 0)
+		common->oem_inquiry = true;
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static DEVICE_ATTR_RW(vendor_string);
+
+static ssize_t product_string_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = sysfs_emit(buf, "%s\n", common->product_string);
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static ssize_t product_string_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = fsg_oem_store_string(common->product_string,
+			sizeof(common->product_string), buf, count);
+	if (ret >= 0)
+		common->oem_inquiry = true;
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static DEVICE_ATTR_RW(product_string);
+
+static ssize_t sua_version_info_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = sysfs_emit(buf, "%s\n", common->version_string);
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static ssize_t sua_version_info_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct fsg_opts *opts = dev_get_drvdata(dev);
+	struct fsg_common *common = opts->common;
+	ssize_t ret;
+
+	mutex_lock(&common->oem_string_lock);
+	ret = fsg_oem_store_string(common->version_string,
+			sizeof(common->version_string), buf, count);
+	mutex_unlock(&common->oem_string_lock);
+
+	return ret;
+}
+
+static DEVICE_ATTR_RW(sua_version_info);
+
+static struct attribute *mass_storage_function_attrs[] = {
+	&dev_attr_inquiry_string.attr,
+	&dev_attr_vendor_string.attr,
+	&dev_attr_product_string.attr,
+	&dev_attr_sua_version_info.attr,
+	NULL,
+};
+
+ATTRIBUTE_GROUPS(mass_storage_function);
+
+#endif
+
 static void fsg_free_inst(struct usb_function_instance *fi)
 {
 	struct fsg_opts *opts;
 
 	opts = fsg_opts_from_func_inst(fi);
+
+#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
+	android_remove_function_device(opts->android_dev);
+#endif
+
 	fsg_common_release(opts->common);
 	kfree(opts);
 }
@@ -3529,6 +3751,22 @@ static struct usb_function_instance *fsg_alloc_inst(void)
 
 	config_group_init_type_name(&opts->lun0.group, "lun.0", &fsg_lun_type);
 	configfs_add_default_group(&opts->lun0.group, &opts->func_inst.group);
+
+#ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
+	opts->android_dev = android_create_function_device(
+			"f_mass_storage", opts,
+			mass_storage_function_groups);
+
+	if (IS_ERR(opts->android_dev)) {
+		pr_debug("Mass Storage OEM sysfs unavailable: %ld\n",
+			 PTR_ERR(opts->android_dev));
+		opts->android_dev = NULL;
+	} else {
+		mutex_lock(&opts->common->oem_string_lock);
+		opts->common->oem_inquiry = true;
+		mutex_unlock(&opts->common->oem_string_lock);
+	}
+#endif
 
 	return &opts->func_inst;
 
