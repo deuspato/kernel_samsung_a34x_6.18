@@ -1060,6 +1060,27 @@ static int do_verify(struct fsg_common *common)
 
 /*-------------------------------------------------------------------------*/
 
+static int fsg_oem_send_message(struct fsg_common *common,
+				const char *message)
+{
+	struct fsg_opts *opts;
+	char state[64];
+	char name[] = "SWITCH_NAME=USB_MESSAGE";
+	char *envp[] = { name, state, NULL };
+
+	if (!common->fsg)
+		return -ENODEV;
+
+	opts = fsg_opts_from_func_inst(common->fsg->function.fi);
+	if (IS_ERR_OR_NULL(opts->android_dev))
+		return -ENODEV;
+
+	snprintf(state, sizeof(state), "SWITCH_STATE=%s", message);
+
+	return kobject_uevent_env(&opts->android_dev->kobj,
+				 KOBJ_CHANGE, envp);
+}
+
 #define SAMSUNG_SCSI_VERSION_INFO	0xfa
 
 static int do_sua_version_info(struct fsg_common *common,
@@ -2213,9 +2234,25 @@ static int do_scsi_command(struct fsg_common *common)
 			reply = do_sua_version_info(common, bh);
 		break;
 
-	case FORMAT_UNIT:
 	case RELEASE_6:
 	case RESERVE_6:
+		common->data_size_from_cmnd = 0;
+		reply = check_command(common, 6, DATA_DIR_NONE,
+				      0, 0, "SUA TIMER");
+		if (reply == 0) {
+			reply = fsg_oem_send_message(common,
+					common->cmnd[0] == RELEASE_6 ?
+					"time stop" : "time reset");
+			if (reply < 0) {
+				if (common->curlun)
+					common->curlun->sense_data =
+						SS_INVALID_COMMAND;
+				reply = -EINVAL;
+			}
+		}
+		break;
+
+	case FORMAT_UNIT:
 	case SEND_DIAGNOSTIC:
 
 	default:
