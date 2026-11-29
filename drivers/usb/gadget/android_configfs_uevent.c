@@ -8,10 +8,12 @@
 #include <linux/err.h>
 #include <linux/kdev_t.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
 
 static struct android_uevent_opts *android_opts;
 
 static DEFINE_SPINLOCK(opts_lock);
+static DEFINE_MUTEX(android_device_lock);
 static DEFINE_IDA(android_ida);
 
 static void android_work(struct work_struct *data)
@@ -144,7 +146,6 @@ ATTRIBUTE_GROUPS(android_usb);
 
 static struct class android_usb_class = {
 	.name = "android_usb",
-	.dev_groups = android_usb_groups,
 };
 
 int android_class_create(void)
@@ -157,7 +158,7 @@ void android_class_destroy(void)
 	class_unregister(&android_usb_class);
 }
 
-int android_device_create(struct android_uevent_opts *opts)
+static int __android_device_create(struct android_uevent_opts *opts)
 {
 	unsigned long flags;
 	struct device *dev;
@@ -171,8 +172,10 @@ int android_device_create(struct android_uevent_opts *opts)
 	if (opts->device_id < 0)
 		return opts->device_id;
 
-	dev = device_create(&android_usb_class, NULL, MKDEV(0, 0),
-			       opts, "android%d", opts->device_id);
+	dev = device_create_with_groups(&android_usb_class, NULL,
+					MKDEV(0, 0),
+			       opts, android_usb_groups,
+					"android%d", opts->device_id);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (IS_ERR(dev)) {
@@ -190,7 +193,7 @@ int android_device_create(struct android_uevent_opts *opts)
 	return 0;
 }
 
-void android_device_destroy(struct android_uevent_opts *opts)
+static void __android_device_destroy(struct android_uevent_opts *opts)
 {
 	unsigned long flags;
 	struct device *dev;
@@ -218,10 +221,13 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	if (opts->device_id >= 0)
 		ida_free(&android_ida, opts->device_id);
 
-	android_opts = NULL;
+	if (android_opts == opts)
+		android_opts = NULL;
 	ida_destroy(&opts->function_ida);
-	device_destroy(dev->class, dev->devt);
 	spin_unlock_irqrestore(&opts_lock, flags);
+
+	if (dev)
+		device_unregister(dev);
 }
 
 static void __android_set_connected(struct android_uevent_opts *opts,
@@ -271,3 +277,81 @@ void android_set_unconfigured(struct android_uevent_opts *opts)
 {
 	__android_set_configured(opts, false);
 }
+
+int android_device_create(struct android_uevent_opts *opts)
+{
+	int ret;
+
+	mutex_lock(&android_device_lock);
+	ret = __android_device_create(opts);
+	mutex_unlock(&android_device_lock);
+
+	return ret;
+}
+
+void android_device_destroy(struct android_uevent_opts *opts)
+{
+	mutex_lock(&android_device_lock);
+	__android_device_destroy(opts);
+	mutex_unlock(&android_device_lock);
+}
+
+struct device *android_create_function_device(char *name, void *drvdata,
+		const struct attribute_group **groups)
+{
+	struct android_uevent_opts *opts;
+	struct device *dev;
+	int id;
+
+	mutex_lock(&android_device_lock);
+
+	opts = android_opts;
+	if (!opts || !opts->dev) {
+		dev = ERR_PTR(-ENODEV);
+		goto out;
+	}
+
+	id = ida_alloc_range(&opts->function_ida, 1, MINORMASK,
+			     GFP_KERNEL);
+	if (id < 0) {
+		dev = ERR_PTR(id);
+		goto out;
+	}
+
+	dev = device_create_with_groups(&android_usb_class,
+					opts->dev, MKDEV(0, id),
+					drvdata, groups, "%s", name);
+
+	if (IS_ERR(dev))
+		ida_free(&opts->function_ida, id);
+
+out:
+	mutex_unlock(&android_device_lock);
+	return dev;
+}
+EXPORT_SYMBOL_GPL(android_create_function_device);
+
+void android_remove_function_device(struct device *dev)
+{
+	struct android_uevent_opts *opts;
+	unsigned int id;
+	bool release_id;
+
+	if (IS_ERR_OR_NULL(dev))
+		return;
+
+	mutex_lock(&android_device_lock);
+
+	opts = android_opts;
+	id = MINOR(dev->devt);
+	release_id = opts && opts->dev &&
+		     dev->parent == opts->dev && id != 0;
+
+	device_unregister(dev);
+
+	if (release_id)
+		ida_free(&opts->function_ida, id);
+
+	mutex_unlock(&android_device_lock);
+}
+EXPORT_SYMBOL_GPL(android_remove_function_device);

@@ -19,6 +19,14 @@ struct android_uevent_opts {
 	struct work_struct work;
 	struct ida function_ida;
 };
+
+struct attribute_group;
+
+struct device *android_create_function_device(char *name, void *drvdata,
+		const struct attribute_group **groups);
+
+void android_remove_function_device(struct device *dev);
+
 #else
 
 struct android_uevent_opts {};
