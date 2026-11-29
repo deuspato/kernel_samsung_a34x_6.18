@@ -1060,6 +1060,23 @@ static int do_verify(struct fsg_common *common)
 
 /*-------------------------------------------------------------------------*/
 
+#define SAMSUNG_SCSI_VERSION_INFO	0xfa
+
+static int do_sua_version_info(struct fsg_common *common,
+			       struct fsg_buffhd *bh)
+{
+	size_t len;
+
+	len = min_t(size_t, common->data_size_from_cmnd,
+		    sizeof(common->version_string));
+
+	mutex_lock(&common->oem_string_lock);
+	memcpy(bh->buf, common->version_string, len);
+	mutex_unlock(&common->oem_string_lock);
+
+	return len;
+}
+
 static int do_inquiry(struct fsg_common *common, struct fsg_buffhd *bh)
 {
 	struct fsg_lun *curlun = common->curlun;
@@ -2180,6 +2197,22 @@ static int do_scsi_command(struct fsg_common *common)
 	 * for anyone interested to implement RESERVE and RELEASE in terms
 	 * of Posix locks.
 	 */
+	case SAMSUNG_SCSI_VERSION_INFO:
+		if (common->cmnd_size < 5) {
+			common->data_size_from_cmnd = 0;
+			common->phase_error = 1;
+			reply = -EINVAL;
+			break;
+		}
+
+		common->data_size_from_cmnd = common->cmnd[4];
+		reply = check_command(common, 5,
+				      DATA_DIR_TO_HOST, BIT(4),
+				      0, "SUA VERSION INFO");
+		if (reply == 0)
+			reply = do_sua_version_info(common, bh);
+		break;
+
 	case FORMAT_UNIT:
 	case RELEASE_6:
 	case RESERVE_6:
