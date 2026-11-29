@@ -16,3 +16,5 @@ obj-$(CONFIG_XIL_AXIS_FIFO)	+= axis-fifo/
 obj-$(CONFIG_GPIB)	 	+= gpib/
 
 obj-$(CONFIG_ASHMEM)		+= android/
+
+obj-$(CONFIG_FAT_COMMON) += samsung/
