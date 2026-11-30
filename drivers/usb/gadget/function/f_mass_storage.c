@@ -613,6 +613,143 @@ static int sleep_thread(struct fsg_common *common, bool can_freeze,
 
 /*-------------------------------------------------------------------------*/
 
+#define SAMSUNG_SCSI_READ_CD	0xbe
+#define FSG_CD_DATA_SIZE		2048U
+#define FSG_CD_RAW_SIZE		2352U
+#define FSG_CD_HEADER_SIZE	16U
+
+/*
+ * Construct a synthetic Mode 1 raw sector.
+ * User data must already be present at offset FSG_CD_HEADER_SIZE.
+ * EDC and ECC are not generated, matching Samsung OEM behavior.
+ */
+static void fsg_cd_data_to_raw(u8 *buf, u32 lba)
+{
+	u64 frames = (u64)lba + 150;
+
+	buf[0] = 0x00;
+	memset(buf + 1, 0xff, 10);
+	buf[11] = 0x00;
+
+	buf[12] = (frames / 75) / 60;
+	buf[13] = (frames / 75) % 60;
+	buf[14] = frames % 75;
+	buf[15] = 0x01;
+
+	memset(buf + FSG_CD_HEADER_SIZE + FSG_CD_DATA_SIZE, 0,
+	       FSG_CD_RAW_SIZE - FSG_CD_HEADER_SIZE - FSG_CD_DATA_SIZE);
+}
+
+/*
+ * READ CD using synthetic Mode 1 raw sectors.
+ * Keep intermediate USB transfers aligned to FSG_BUFLEN,
+ * even when a raw sector spans two USB buffers.
+ */
+static int do_read_cd(struct fsg_common *common)
+{
+	struct fsg_lun *curlun = common->curlun;
+	struct fsg_buffhd *bh;
+	u32 lba = get_unaligned_be32(&common->cmnd[2]);
+	u32 amount_left = common->data_size_from_cmnd;
+	unsigned int sector_pos = FSG_CD_RAW_SIZE;
+	unsigned int filled, amount;
+	loff_t offset;
+	ssize_t nread;
+	u8 *sector;
+	int rc;
+
+	if (!amount_left)
+		return -EIO;
+
+	sector = kmalloc(FSG_CD_RAW_SIZE, GFP_KERNEL);
+	if (!sector) {
+		curlun->sense_data = SS_UNRECOVERED_READ_ERROR;
+		return -EINVAL;
+	}
+
+	for (;;) {
+		bh = common->next_buffhd_to_fill;
+		rc = sleep_thread(common, false, bh);
+		if (rc)
+			goto out;
+
+		filled = 0;
+
+		while (amount_left && filled < FSG_BUFLEN) {
+			if (sector_pos == FSG_CD_RAW_SIZE) {
+				if (lba >= curlun->num_sectors) {
+					curlun->sense_data =
+						SS_LOGICAL_BLOCK_ADDRESS_OUT_OF_RANGE;
+					goto read_error;
+				}
+
+				offset = (loff_t)lba * FSG_CD_DATA_SIZE;
+
+				nread = kernel_read(curlun->filp,
+					sector + FSG_CD_HEADER_SIZE,
+					FSG_CD_DATA_SIZE, &offset);
+
+				if (signal_pending(current)) {
+					rc = -EINTR;
+					goto out;
+				}
+
+				if (nread != FSG_CD_DATA_SIZE) {
+					curlun->sense_data =
+						SS_UNRECOVERED_READ_ERROR;
+					goto read_error;
+				}
+
+				fsg_cd_data_to_raw(sector, lba);
+				lba++;
+				sector_pos = 0;
+			}
+
+			amount = min(amount_left, FSG_BUFLEN - filled);
+			amount = min(amount,
+				     FSG_CD_RAW_SIZE - sector_pos);
+
+			memcpy((u8 *)bh->buf + filled,
+			       sector + sector_pos, amount);
+
+			sector_pos += amount;
+			filled += amount;
+			amount_left -= amount;
+		}
+
+		common->residue -= filled;
+		bh->inreq->length = filled;
+		bh->state = BUF_STATE_FULL;
+
+		if (!amount_left)
+			break;
+
+		bh->inreq->zero = 0;
+		if (!start_in_transfer(common, bh)) {
+			rc = -EIO;
+			goto out;
+		}
+
+		common->next_buffhd_to_fill = bh->next;
+	}
+
+	rc = -EIO;
+	goto out;
+
+read_error:
+	curlun->sense_data_info = lba;
+	curlun->info_valid = 1;
+
+	common->residue -= filled;
+	bh->inreq->length = filled;
+	bh->state = BUF_STATE_FULL;
+	rc = -EIO;
+
+out:
+	kfree(sector);
+	return rc;
+}
+
 static int do_read(struct fsg_common *common)
 {
 	struct fsg_lun		*curlun = common->curlun;
@@ -641,7 +778,8 @@ static int do_read(struct fsg_common *common)
 		 * cache) and FUA (Force Unit Access = don't read from the
 		 * cache), but we don't implement them.
 		 */
-		if ((common->cmnd[1] & ~0x18) != 0) {
+		if (common->cmnd[0] != SAMSUNG_SCSI_READ_CD &&
+		    (common->cmnd[1] & ~0x18) != 0) {
 			curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
 			return -EINVAL;
 		}
@@ -1388,8 +1526,8 @@ static int do_mode_sense(struct fsg_common *common, struct fsg_buffhd *bh)
 	/* No block descriptors */
 
 	/*
-	 * The mode pages, in numerical order.  The only page we support
-	 * is the Caching page.
+	 * The mode pages, in numerical order: Caching and CD-ROM
+	 * Capabilities.
 	 */
 	if (page_code == 0x08 || all_pages) {
 		valid_page = 1;
@@ -1410,6 +1548,23 @@ static int do_mode_sense(struct fsg_common *common, struct fsg_buffhd *bh)
 					/* Maximum prefetch ceiling */
 		}
 		buf += 12;
+	}
+
+	/* CD-ROM capabilities and mechanical status page */
+	if (curlun->cdrom && (page_code == 0x2a || all_pages)) {
+		valid_page = 1;
+		buf[0] = 0x2a;
+		buf[1] = 26;
+		memset(buf + 2, 0, 26);
+
+		if (!changeable_values) {
+			buf[2] = 0x02;
+			buf[3] = 0x02;
+			buf[4] = 0x04;
+			buf[6] = 0x28;
+		}
+
+		buf += 28;
 	}
 
 	/*
@@ -1454,6 +1609,9 @@ static int do_start_stop(struct fsg_common *common)
 	 * available for use as soon as it is loaded.
 	 */
 	if (start) {
+		if (loej)
+			fsg_oem_send_message(common, "Load AT");
+
 		if (!fsg_lun_is_open(curlun)) {
 			curlun->sense_data = SS_MEDIUM_NOT_PRESENT;
 			return -EINVAL;
@@ -1476,6 +1634,8 @@ static int do_start_stop(struct fsg_common *common)
 	fsg_lun_close(curlun);
 	up_write(&common->filesem);
 	down_read(&common->filesem);
+
+	fsg_oem_send_message(common, "Load User");
 
 	return 0;
 }
@@ -1936,6 +2096,89 @@ static int check_command_size_in_blocks(struct fsg_common *common,
 			mask, needs_medium, name);
 }
 
+static int check_read_cd_command(struct fsg_common *common)
+{
+	struct fsg_lun *curlun = common->curlun;
+	u32 sectors, sector_size, lba;
+	u8 expected_type;
+
+	/*
+	 * Initialize BOT accounting before validating the CDB,
+	 * since malformed commands may bypass check_command().
+	 */
+	common->data_size_from_cmnd = 0;
+	common->residue = common->data_size;
+	common->usb_amount_left = common->data_size;
+	common->bad_lun_okay = 0;
+
+	if (common->cmnd_size < 12) {
+		common->phase_error = 1;
+		return -EINVAL;
+	}
+
+	if (!curlun)
+		return -EINVAL;
+
+	if (!curlun->cdrom) {
+		curlun->sense_data = SS_INVALID_COMMAND;
+		return -EINVAL;
+	}
+
+	if (curlun->blksize != FSG_CD_DATA_SIZE)
+		goto invalid_field;
+
+	expected_type = (common->cmnd[1] >> 2) & 0x07;
+
+	/* Accept any sector type or explicitly Mode 1. */
+	if (expected_type != 0 && expected_type != 2)
+		goto invalid_field;
+
+	if (common->cmnd[1] & ~0x1c)
+		goto invalid_field;
+
+	if (common->cmnd[10])
+		goto invalid_field;
+
+	switch (common->cmnd[9]) {
+	case 0x10:
+		sector_size = FSG_CD_DATA_SIZE;
+		break;
+	case 0xf8:
+		sector_size = FSG_CD_RAW_SIZE;
+		break;
+	default:
+		goto invalid_field;
+	}
+
+	sectors = get_unaligned_be24(&common->cmnd[6]);
+	lba = get_unaligned_be32(&common->cmnd[2]);
+
+	if (check_mul_overflow(sectors, sector_size,
+			       &common->data_size_from_cmnd)) {
+		common->data_size_from_cmnd = 0;
+		goto invalid_field;
+	}
+
+	if (sectors &&
+	    ((u64)lba + sectors > curlun->num_sectors)) {
+		curlun->sense_data =
+			SS_LOGICAL_BLOCK_ADDRESS_OUT_OF_RANGE;
+		return -EINVAL;
+	}
+
+	/* Keep the synthetic binary MSF minute field representable. */
+	if (sector_size == FSG_CD_RAW_SIZE && sectors &&
+	    (u64)lba + sectors - 1 + 150 >= 256ULL * 60 * 75)
+		goto invalid_field;
+
+	return check_command(common, 12, DATA_DIR_TO_HOST,
+			     BIT(1) | (0xff << 2), 1, "READ CD");
+
+invalid_field:
+	curlun->sense_data = SS_INVALID_FIELD_IN_CDB;
+	return -EINVAL;
+}
+
 static int do_scsi_command(struct fsg_common *common)
 {
 	struct fsg_buffhd	*bh;
@@ -2056,6 +2299,22 @@ static int do_scsi_command(struct fsg_common *common)
 				      (1<<1) | (0xff<<2) | (0xf<<10), 1,
 				      "READ(16)");
 		if (reply == 0)
+			reply = do_read(common);
+		break;
+
+	case SAMSUNG_SCSI_READ_CD:
+		reply = check_read_cd_command(common);
+		if (reply)
+			break;
+
+		if (!common->data_size_from_cmnd) {
+			reply = 0;
+			break;
+		}
+
+		if (common->cmnd[9] == 0xf8)
+			reply = do_read_cd(common);
+		else
 			reply = do_read(common);
 		break;
 
@@ -2219,6 +2478,10 @@ static int do_scsi_command(struct fsg_common *common)
 	 * of Posix locks.
 	 */
 	case SAMSUNG_SCSI_VERSION_INFO:
+		common->residue = common->data_size;
+		common->usb_amount_left = common->data_size;
+		common->bad_lun_okay = 0;
+
 		if (common->cmnd_size < 5) {
 			common->data_size_from_cmnd = 0;
 			common->phase_error = 1;
