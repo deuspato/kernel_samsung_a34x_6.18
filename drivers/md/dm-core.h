@@ -163,6 +163,7 @@ struct mapped_device {
 #define DMF_POST_SUSPENDING 8
 #define DMF_EMULATE_ZONE_APPEND 9
 #define DMF_QUEUE_STOPPED 10
+#define DMF_RELIABLE_WRITE 31
 
 static inline sector_t dm_get_size(struct mapped_device *md)
 {

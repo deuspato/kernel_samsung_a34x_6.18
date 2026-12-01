@@ -30,6 +30,7 @@
 #include <linux/pr.h>
 #include <linux/refcount.h>
 #include <linux/part_stat.h>
+#include <linux/dm-ioctl.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
 
@@ -456,6 +457,21 @@ static int dm_blk_ioctl(struct block_device *bdev, blk_mode_t mode,
 	struct mapped_device *md = bdev->bd_disk->private_data;
 	int r, srcu_idx;
 	bool forward = true;
+
+	/* Samsung reliable write block device ioctls */
+	switch (cmd) {
+	case DM_BLK_SET_RELIABLE_WRITE:
+	case DM_BLK_CLEAR_RELIABLE_WRITE:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+
+		if (cmd == DM_BLK_SET_RELIABLE_WRITE)
+			set_bit(DMF_RELIABLE_WRITE, &md->flags);
+		else
+			clear_bit(DMF_RELIABLE_WRITE, &md->flags);
+
+		return 0;
+	}
 
 	r = dm_prepare_ioctl(md, &srcu_idx, &bdev, cmd, arg, &forward);
 	if (!forward || r < 0)
@@ -2071,6 +2087,11 @@ static void dm_submit_bio(struct bio *bio)
 		bio_io_error(bio);
 		goto out;
 	}
+
+	/* Samsung reliable write */
+	if (test_bit(DMF_RELIABLE_WRITE, &md->flags) &&
+	    bio_op(bio) == REQ_OP_WRITE)
+		bio->bi_opf |= REQ_FUA;
 
 	/* If suspended, queue this IO for later */
 	if (unlikely(test_bit(DMF_BLOCK_IO_FOR_SUSPEND, &md->flags))) {
